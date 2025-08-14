@@ -32,6 +32,7 @@ import torchaudio
 import torchaudio.compliance.kaldi as kaldi
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 from tqdm import tqdm
+from datasets import load_dataset
 
 from flashcosyvoice.config import Config, CosyVoice2LLMConfig, SamplingParams
 from flashcosyvoice.cosyvoice2 import CosyVoice2
@@ -51,10 +52,18 @@ def save_file_async(
 ):
     """Save audio asynchronously."""
     try:
-        os.makedirs(os.path.dirname(info['wav']), exist_ok=True)
+        # Determine output path
+        if info.get('wav') is not None:
+            output_path = info['wav']
+        else:
+            # For HuggingFace datasets, use output_dir + id.wav
+            output_path = os.path.join(info.get('output_dir', './outputs'), f"{info['key']}.wav")
+            info['wav'] = output_path
+        
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
         if wav is not None:
             wav = wav.cpu()
-            torchaudio.save(info['wav'], wav, 24000)
+            torchaudio.save(output_path, wav, 24000)
             duration = wav.shape[-1] / 24000.0
             rtf = ((timing_stats['dataloader_time'] + timing_stats['model_inference_time']) / timing_stats['batch_size']) / duration
             timing_stats['rtf'] = rtf
@@ -63,7 +72,8 @@ def save_file_async(
         info['timing_stats'] = timing_stats
         info['prompt_speech_tokens'] = prompt_speech_tokens
         info['generated_speech_tokens'] = generated_speech_tokens
-        with open(f"{info['wav'].replace('.wav', '.json')}", "w") as f:
+        del info['prompt_audio_array']
+        with open(f"{output_path.replace('.wav', '.json')}", "w") as f:
             json.dump(info, f, ensure_ascii=False, indent=4)
         return duration
     except Exception as e:
@@ -74,50 +84,102 @@ def save_file_async(
 
 class AudioDataset(Dataset):
 
-    def __init__(self, text_norm, text_tokenizer, data_list, model_config: Config):
+    def __init__(self, text_norm, text_tokenizer, data_list=None, huggingface_dataset_split=None, model_config: Config=None, output_dir=None):
         self.datas = []
         self.text_norm = text_norm
         self.model_config = model_config
+        self.output_dir = output_dir
 
-        """Example data_list:
-        ```
-        {"key": "uttid_1", "prompt_text": "你好，我是小明。", "text": "你好，我是小红。", "prompt_wav": "/mnt/data/audio/00000000.wav", "wav": "/mnt/data/audio_synthetic/uttid_1.wav"}
-        {"key": "uttid_2", "prompt_text": "你好，我是小红。", "text": "你好，我是小明。", "prompt_wav": "/mnt/data/audio/00000001.wav", "wav": "/mnt/data/audio_synthetic/uttid_2.wav"}
-        ```
-        Note:
-            - `key` is the key of this sample.
-            - `prompt_text` is the text used for prompt.
-            - `text` is the text used for generating real audio.
-            - `prompt_wav` is the audio used for prompt.
-            - `wav` is the path to the generated audio to be saved (we highly recommend to pre-define the save path before running the script).
-        """
-        missing = 0
-        with open(data_list, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-            total_lines = len(lines)
-            if torch.distributed.get_node_local_rank() == 0:
-                iterator = tqdm(lines, desc='Loading data')
-            else:
-                iterator = lines
-            for line in iterator:
-                data = json.loads(line.strip())
-                valid = True
-                for k in ['key', 'prompt_text', 'text', 'prompt_wav']:
-                    if k not in data:
-                        valid = False
-                        break
-                    if data[k] is None:
-                        valid = False
-                        break
-                if not os.path.exists(data['prompt_wav']):
-                    valid = False
-                if valid:
-                    self.datas.append(data)
+        if data_list is not None:
+            """Example data_list:
+            ```
+            {"key": "uttid_1", "prompt_text": "你好，我是小明。", "text": "你好，我是小红。", "prompt_wav": "/mnt/data/audio/00000000.wav", "wav": "/mnt/data/audio_synthetic/uttid_1.wav"}
+            {"key": "uttid_2", "prompt_text": "你好，我是小红。", "text": "你好，我是小明。", "prompt_wav": "/mnt/data/audio/00000001.wav", "wav": "/mnt/data/audio_synthetic/uttid_2.wav"}
+            ```
+            Note:
+                - `key` is the key of this sample.
+                - `prompt_text` is the text used for prompt.
+                - `text` is the text used for generating real audio.
+                - `prompt_wav` is the audio used for prompt.
+                - `wav` is the path to the generated audio to be saved (we highly recommend to pre-define the save path before running the script).
+            """
+            missing = 0
+            with open(data_list, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+                total_lines = len(lines)
+                if torch.distributed.get_node_local_rank() == 0:
+                    iterator = tqdm(lines, desc='Loading data')
                 else:
-                    missing += 1
-        if torch.distributed.get_node_local_rank() == 0:
-            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-            tqdm.write(f'[{timestamp}] - [INFO] - Loaded {total_lines} lines, found {missing} missing lines, total valid lines == {len(self.datas)}.')
+                    iterator = lines
+                for line in iterator:
+                    data = json.loads(line.strip())
+                    valid = True
+                    for k in ['key', 'prompt_text', 'text', 'prompt_wav']:
+                        if k not in data:
+                            valid = False
+                            break
+                        if data[k] is None:
+                            valid = False
+                            break
+                    if not os.path.exists(data['prompt_wav']):
+                        valid = False
+                    if valid:
+                        self.datas.append(data)
+                    else:
+                        missing += 1
+            if torch.distributed.get_node_local_rank() == 0:
+                timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+                tqdm.write(f'[{timestamp}] - [INFO] - Loaded {total_lines} lines, found {missing} missing lines, total valid lines == {len(self.datas)}.')
+        
+        elif huggingface_dataset_split is not None:
+            """Load data from HuggingFace dataset"""
+            try:
+                # Determine dataset name based on split name
+                if 'zero' in huggingface_dataset_split:
+                    dataset_name = "yuekai/CV3-Eval"
+                else:
+                    dataset_name = "yuekai/seed_tts_cosy2"
+                
+                dataset = load_dataset(dataset_name, split=huggingface_dataset_split, trust_remote_code=True)
+                
+                if torch.distributed.get_node_local_rank() == 0:
+                    iterator = tqdm(dataset, desc='Loading HuggingFace dataset')
+                else:
+                    iterator = dataset
+                
+                for item in iterator:
+                    # Convert HuggingFace dataset item to our format
+                    data = {
+                        'key': item['id'],
+                        'prompt_text': item['prompt_text'],
+                        'text': item['target_text'],
+                        'prompt_wav': item['prompt_audio']['path'] if 'path' in item['prompt_audio'] else None,
+                        'wav': os.path.join(output_dir, f"{item['id']}.wav") if output_dir else None,
+                        'output_dir': output_dir
+                    }
+                    
+                    # Check if prompt_audio has array data (for in-memory audio)
+                    if 'array' in item['prompt_audio']:
+                        data['prompt_audio_array'] = item['prompt_audio']['array']
+                        data['prompt_audio_sr'] = item['prompt_audio']['sampling_rate']
+                    
+                    valid = True
+                    for k in ['key', 'prompt_text', 'text']:
+                        if k not in data or data[k] is None:
+                            valid = False
+                            break
+                    
+                    if valid:
+                        self.datas.append(data)
+                
+                if torch.distributed.get_node_local_rank() == 0:
+                    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+                    tqdm.write(f'[{timestamp}] - [INFO] - Loaded {len(self.datas)} samples from HuggingFace dataset {dataset_name}/{huggingface_dataset_split}.')
+            
+            except Exception as e:
+                timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+                tqdm.write(f'[{timestamp}] - [ERROR] - Failed to load HuggingFace dataset: {e}')
+                raise
 
         self.text_tokenizer = text_tokenizer
 
@@ -135,7 +197,16 @@ class AudioDataset(Dataset):
 
         try:
             # 1. feature for s3tokenizer
-            audio = s3tokenizer.load_audio(data['prompt_wav'], sr=16000)  # [T]
+            if 'prompt_audio_array' in data:
+                # Handle in-memory audio from HuggingFace dataset
+                audio = torch.from_numpy(data['prompt_audio_array']).float()
+                if data['prompt_audio_sr'] != 16000:
+                    resampler = torchaudio.transforms.Resample(data['prompt_audio_sr'], 16000)
+                    audio = resampler(audio)
+            else:
+                # Handle file path audio
+                audio = s3tokenizer.load_audio(data['prompt_wav'], sr=16000)  # [T]
+            
             log_mel = s3tokenizer.log_mel_spectrogram(audio)  # [num_mels, T]
 
             # 2. feature for speaker embedding
@@ -146,11 +217,18 @@ class AudioDataset(Dataset):
             )[0].flatten().tolist()
 
             # 3. feature for flow
-            audio, sample_rate = torchaudio.load(data['prompt_wav'], backend='soundfile')
-            audio = audio.mean(dim=0, keepdim=True)  # [1, T]
+            if 'prompt_audio_array' in data:
+                # Handle in-memory audio from HuggingFace dataset
+                audio_flow = torch.from_numpy(data['prompt_audio_array']).float().unsqueeze(0)  # [1, T]
+                sample_rate = data['prompt_audio_sr']
+            else:
+                # Handle file path audio
+                audio_flow, sample_rate = torchaudio.load(data['prompt_wav'], backend='soundfile')
+                audio_flow = audio_flow.mean(dim=0, keepdim=True)  # [1, T]
+            
             if sample_rate != 24000:
-                audio = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=24000)(audio)
-            mel = mel_spectrogram(audio).transpose(1, 2).squeeze(0)  # [T, num_mels]
+                audio_flow = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=24000)(audio_flow)
+            mel = mel_spectrogram(audio_flow).transpose(1, 2).squeeze(0)  # [T, num_mels]
             mel_len = mel.shape[0]
 
             # 4. feature for llm
@@ -190,7 +268,7 @@ def collate_fn(batch):
     prompt_mels_lens_for_flow = torch.tensor(prompt_mels_lens_for_flow)
     spk_emb_for_flow = [item["spk_emb"] for item in batch if item is not None]
     spk_emb_for_flow = torch.tensor(spk_emb_for_flow)
-    sampling_params = [SamplingParams(min_tokens=item["min_tokens"], max_tokens=item["max_tokens"], use_ras=True) for item in batch if item is not None]
+    sampling_params = [SamplingParams(min_tokens=item["min_tokens"], max_tokens=item["max_tokens"], use_ras=False) for item in batch if item is not None]
     infos = [item["info"] for item in batch if item is not None]
     return {
         "prompt_mels_for_llm": prompt_mels_for_llm,
@@ -223,9 +301,14 @@ def get_args():
                         type=str,
                         help='model path')
     parser.add_argument('--data_list',
-                        required=True,
                         type=str,
-                        help='data list')
+                        help='data list file path (mutually exclusive with huggingface_dataset_split)')
+    parser.add_argument('--huggingface_dataset_split',
+                        type=str,
+                        help='huggingface dataset split name (mutually exclusive with data_list)')
+    parser.add_argument('--output_dir',
+                        type=str,
+                        help='output directory for generated audio files')
     parser.add_argument('--batch_size_dataloader',
                         required=True,
                         type=int,
@@ -256,11 +339,22 @@ def get_args():
                         default=1986,
                         help='random seed for generation')
     args = parser.parse_args()
+    
+    # Validate mutually exclusive arguments
+    if args.data_list is None and args.huggingface_dataset_split is None:
+        parser.error("Either --data_list or --huggingface_dataset_split must be specified")
+    if args.data_list is not None and args.huggingface_dataset_split is not None:
+        parser.error("--data_list and --huggingface_dataset_split cannot be specified together")
+    
     return args
 
 
 def main():
     args = get_args()
+
+    # Create output directory if specified
+    if args.output_dir:
+        os.makedirs(args.output_dir, exist_ok=True)
 
     if args.enable_tn:
         # Check python version, if == 3.10, use ttsfrd
@@ -292,7 +386,7 @@ def main():
 
     set_all_random_seed(args.seed)
 
-    dataset = AudioDataset(text_norm, model.llm.tokenizer, args.data_list, config)
+    dataset = AudioDataset(text_norm, model.llm.tokenizer, args.data_list, args.huggingface_dataset_split, config, args.output_dir)
     sampler = DistributedSampler(dataset,
                                  num_replicas=world_size,
                                  rank=rank)
@@ -300,121 +394,124 @@ def main():
                             sampler=sampler, shuffle=False, prefetch_factor=args.prefetch, collate_fn=collate_fn)
     total_steps = len(dataset)
 
-    if local_rank == 0:
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-        tqdm.write(f"[{timestamp}] - [INFO] - {args}")
-        progress_bar = tqdm(total=total_steps, desc="Processing samples", unit="wav",
-                            position=0, leave=True, dynamic_ncols=True)
+    # warm up run
+    for _ in range(3):
+        print(f"warm up run {_}")
+        if local_rank == 0:
+            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+            tqdm.write(f"[{timestamp}] - [INFO] - {args}")
+            progress_bar = tqdm(total=total_steps, desc="Processing samples", unit="wav",
+                                position=0, leave=True, dynamic_ncols=True)
 
-    cpu_counts = os.cpu_count()
-    executor = ThreadPoolExecutor(max_workers=min(args.batch_size_dataloader, cpu_counts // 8))
-    pending_futures = []
-    dataloader_iter = iter(dataloader)
-    succeed_duration = 0.01  # avoid division by zero
-    start_time = time.time()
-    estimated_total_wavs = 0
-    succeed_wavs = 0
-    failed_wavs = 0
-    last_print_time = start_time
+        cpu_counts = os.cpu_count()
+        executor = ThreadPoolExecutor(max_workers=min(args.batch_size_dataloader, cpu_counts // 8))
+        pending_futures = []
+        dataloader_iter = iter(dataloader)
+        succeed_duration = 0.01  # avoid division by zero
+        start_time = time.time()
+        estimated_total_wavs = 0
+        succeed_wavs = 0
+        failed_wavs = 0
+        last_print_time = start_time
 
-    while True:
-        try:
-            dataloader_start = time.time()
-            batch = next(dataloader_iter)
-            dataloader_time = time.time() - dataloader_start
+        while True:
+            try:
+                dataloader_start = time.time()
+                batch = next(dataloader_iter)
+                dataloader_time = time.time() - dataloader_start
 
-            if len(batch['infos']) == 0:
+                if len(batch['infos']) == 0:
+                    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+                    tqdm.write(f"[{timestamp}] - [WARNING] - rank {rank} of {world_size}: No valid batch found, skipping this batch...")
+                    continue
+
+                model_start = time.time()
+                results_dict, timing_stats = model(**batch, batch_size_flow=args.batch_size_flow,
+                                                only_llm=args.only_llm)
+                model_time = time.time() - model_start
+
+                estimated_total_wavs += len(results_dict['generated_wavs'])
+
+                timing_stats['dataloader_time'] = dataloader_time
+                timing_stats['model_inference_time'] = model_time
+
+                if args.only_llm:
+                    results_dict['generated_wavs'] = [None] * len(results_dict['prompt_speech_tokens'])
+
+                for i in range(len(results_dict['generated_wavs'])):
+                    future = executor.submit(
+                        save_file_async, results_dict['generated_wavs'][i],
+                        results_dict['prompt_speech_tokens'][i],
+                        results_dict['generated_speech_tokens'][i],
+                        batch['infos'][i].copy(), timing_stats.copy()
+                    )
+                    pending_futures.append(future)
+
+                completed_futures = []
+                for future in pending_futures:
+                    if future.done():
+                        try:
+                            duration = future.result()
+                            succeed_duration += duration
+                            succeed_wavs += 1
+                        except Exception as e:
+                            failed_wavs += 1
+                            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+                            tqdm.write(f"[{timestamp}] - [ERROR] - rank {rank} of {world_size}: Error in async save task: {e}")
+                        completed_futures.append(future)
+
+                for future in completed_futures:
+                    pending_futures.remove(future)
+
+                if local_rank == 0:
+                    update_n = world_size * len(batch["prompt_text_tokens_for_llm"])
+                    if progress_bar.n + update_n > progress_bar.total:
+                        progress_bar.update(progress_bar.total - progress_bar.n)
+                    else:
+                        progress_bar.update(update_n)
+
+                    current_time = time.time()
+                    if current_time - last_print_time >= 120 and not args.only_llm:
+                        elapsed_time = current_time - start_time
+                        avg_duration = succeed_duration / succeed_wavs if succeed_wavs > 0 else 0
+                        estimated_total_duration = avg_duration * estimated_total_wavs
+                        current_rtf = elapsed_time / estimated_total_duration if estimated_total_duration > 0.01 else 0
+                        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+                        tqdm.write(f"[{timestamp}] - [INFO] - rank {rank} of {world_size}: Estimated total wavs: {estimated_total_wavs} ({estimated_total_wavs - succeed_wavs} pending to save), Succeed wavs: {succeed_wavs}, Failed wavs: {failed_wavs}, Estimated total duration: {estimated_total_duration:.2f}s ({estimated_total_duration / 3600:.2f} h), Estimated RTF: {current_rtf:.5f}, Elapsed time: {elapsed_time:.2f}s")  # noqa
+                        last_print_time = current_time
+            except StopIteration:
+                break
+            except Exception as e:
+                failed_wavs += 1
                 timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-                tqdm.write(f"[{timestamp}] - [WARNING] - rank {rank} of {world_size}: No valid batch found, skipping this batch...")
+                tqdm.write(f"[{timestamp}] - [ERROR] - rank {rank} of {world_size}: Error in main loop: {e}")
                 continue
 
-            model_start = time.time()
-            results_dict, timing_stats = model(**batch, batch_size_flow=args.batch_size_flow,
-                                               only_llm=args.only_llm)
-            model_time = time.time() - model_start
+        total_time = time.time() - start_time
 
-            estimated_total_wavs += len(results_dict['generated_wavs'])
-
-            timing_stats['dataloader_time'] = dataloader_time
-            timing_stats['model_inference_time'] = model_time
-
-            if args.only_llm:
-                results_dict['generated_wavs'] = [None] * len(results_dict['prompt_speech_tokens'])
-
-            for i in range(len(results_dict['generated_wavs'])):
-                future = executor.submit(
-                    save_file_async, results_dict['generated_wavs'][i],
-                    results_dict['prompt_speech_tokens'][i],
-                    results_dict['generated_speech_tokens'][i],
-                    batch['infos'][i].copy(), timing_stats.copy()
-                )
-                pending_futures.append(future)
-
-            completed_futures = []
-            for future in pending_futures:
-                if future.done():
-                    try:
-                        duration = future.result()
-                        succeed_duration += duration
-                        succeed_wavs += 1
-                    except Exception as e:
-                        failed_wavs += 1
-                        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-                        tqdm.write(f"[{timestamp}] - [ERROR] - rank {rank} of {world_size}: Error in async save task: {e}")
-                    completed_futures.append(future)
-
-            for future in completed_futures:
-                pending_futures.remove(future)
-
-            if local_rank == 0:
-                update_n = world_size * len(batch["prompt_text_tokens_for_llm"])
-                if progress_bar.n + update_n > progress_bar.total:
-                    progress_bar.update(progress_bar.total - progress_bar.n)
-                else:
-                    progress_bar.update(update_n)
-
-                current_time = time.time()
-                if current_time - last_print_time >= 120 and not args.only_llm:
-                    elapsed_time = current_time - start_time
-                    avg_duration = succeed_duration / succeed_wavs if succeed_wavs > 0 else 0
-                    estimated_total_duration = avg_duration * estimated_total_wavs
-                    current_rtf = elapsed_time / estimated_total_duration if estimated_total_duration > 0.01 else 0
-                    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-                    tqdm.write(f"[{timestamp}] - [INFO] - rank {rank} of {world_size}: Estimated total wavs: {estimated_total_wavs} ({estimated_total_wavs - succeed_wavs} pending to save), Succeed wavs: {succeed_wavs}, Failed wavs: {failed_wavs}, Estimated total duration: {estimated_total_duration:.2f}s ({estimated_total_duration / 3600:.2f} h), Estimated RTF: {current_rtf:.5f}, Elapsed time: {elapsed_time:.2f}s")  # noqa
-                    last_print_time = current_time
-        except StopIteration:
-            break
-        except Exception as e:
-            failed_wavs += 1
+        if local_rank == 0:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-            tqdm.write(f"[{timestamp}] - [ERROR] - rank {rank} of {world_size}: Error in main loop: {e}")
-            continue
+            tqdm.write(f"[{timestamp}] - [INFO] - Waiting for {len(pending_futures)} pending save tasks to complete...")
 
-    total_time = time.time() - start_time
+        for future in pending_futures:
+            try:
+                duration = future.result(timeout=60)
+                succeed_duration += duration
+                succeed_wavs += 1
+            except Exception as e:
+                failed_wavs += 1
+                timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+                tqdm.write(f"[{timestamp}] - [ERROR] - rank {rank} of {world_size}: Error in final async save task: {e}")
+        executor.shutdown(wait=True)
 
-    if local_rank == 0:
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-        tqdm.write(f"[{timestamp}] - [INFO] - Waiting for {len(pending_futures)} pending save tasks to complete...")
-
-    for future in pending_futures:
-        try:
-            duration = future.result(timeout=60)
-            succeed_duration += duration
-            succeed_wavs += 1
-        except Exception as e:
-            failed_wavs += 1
+        if local_rank == 0:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-            tqdm.write(f"[{timestamp}] - [ERROR] - rank {rank} of {world_size}: Error in final async save task: {e}")
-    executor.shutdown(wait=True)
+            tqdm.write(f"[{timestamp}] - [INFO] - All async save tasks completed.")
+            progress_bar.close()
 
-    if local_rank == 0:
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-        tqdm.write(f"[{timestamp}] - [INFO] - All async save tasks completed.")
-        progress_bar.close()
-
-    if not args.only_llm:
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-        tqdm.write(f"[{timestamp}] - [INFO] - rank {rank} of {world_size}: Final Report - Succeed wavs: {succeed_wavs}, Failed wavs: {failed_wavs}, Total duration: {succeed_duration:.2f}s ({succeed_duration / 3600:.2f} h), RTF: {total_time / succeed_duration:.5f}")  # noqa
+        if not args.only_llm:
+            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+            tqdm.write(f"[{timestamp}] - [INFO] - rank {rank} of {world_size}: Final Report - Succeed wavs: {succeed_wavs}, Failed wavs: {failed_wavs}, Total duration: {succeed_duration:.2f}s ({succeed_duration / 3600:.2f} h), RTF: {total_time / succeed_duration:.5f}")  # noqa
 
     dist.barrier()
     dist.destroy_process_group()
