@@ -29,7 +29,7 @@ class CosyVoice2(torch.nn.Module):
         super().__init__()
         self.config = Config() if config is None else config
 
-        self.audio_tokenizer = s3tokenizer.load_model("speech_tokenizer_v2_25hz").cuda().eval()
+        self.audio_tokenizer = s3tokenizer.load_model(f"{self.config.model}/speech_tokenizer_v2.onnx").cuda().eval()
 
         self.llm = LLMEngine(**self.config.__dict__)
 
